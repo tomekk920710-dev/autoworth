@@ -6,21 +6,48 @@ import jwt from "jsonwebtoken";
 import cookieParser from "cookie-parser";
 import Stripe from "stripe";
 import PDFDocument from "pdfkit";
-import {recalculateSavedEconomics} from "./economics.js";
+import {calculateRiskAdjustedEconomics,recalculateSavedEconomics,classifyEconomicsModel} from "./economics.js";
 import {isSessionVersionCurrent} from "./auth-session.js";
+import {sendAuthEmail as deliverAuthEmail} from "./auth-email.js";
+import {issueSingleActiveAuthToken} from "./auth-token.js";
+import {getStripeTestSecretKey} from "./stripe-config.js";
+import {resolvePublicAppOrigin} from "./public-origin.js";
 import path from "path";
 import {existsSync,mkdirSync} from "fs";
 import {fileURLToPath} from "url";
 import {randomBytes,createHash} from "crypto";
 
 const __dirname=path.dirname(fileURLToPath(import.meta.url));
+function validateAndNormalizeEconomics(payload){
+ if(!payload||typeof payload!=="object"||Array.isArray(payload))return {ok:false,error:"Valid economics data is required."};
+ const classification=classifyEconomicsModel(payload);
+ if(!classification.ok)return {ok:false,error:classification.error};
+ const result=classification.model==="v24"?calculateRiskAdjustedEconomics(payload):recalculateSavedEconomics(payload);
+ if(!result.ok)return {ok:false,error:result.error||"Economics inputs are invalid."};
+ if(classification.model==="v24")return {ok:true,economics:{...payload,...result.economics}};
+ // Historical records with no marker remain legacy only when they contain no V2.4-only fields.
+ return {ok:true,economics:{...payload,...result.economics,modelVersion:"2.3-legacy",legacy:true}};
+}
+
 const app=express(), PORT=process.env.PORT||3000;
+const IS_PRODUCTION=process.env.NODE_ENV === "production";
+// Email and Checkout links must come from trusted deployment configuration,
+// never from request Host / forwarded-host headers.
+let PUBLIC_APP_ORIGIN;
+try{ PUBLIC_APP_ORIGIN=resolvePublicAppOrigin(process.env.PUBLIC_APP_URL,{production:IS_PRODUCTION,port:PORT}); }
+catch(error){ console.error("FATAL:",error.message); process.exit(1); }
 // Render terminates TLS at its proxy. Trust only the directly connected proxy hop.
-if(process.env.NODE_ENV === "production") app.set("trust proxy", 1);
-const JWT_SECRET=process.env.JWT_SECRET || (process.env.NODE_ENV === "production" ? "" : "dev-only-change-me");
-if(process.env.NODE_ENV === "production" && !process.env.JWT_SECRET){ console.error("FATAL: JWT_SECRET is required in production."); process.exit(1); }
+if(IS_PRODUCTION) app.set("trust proxy", 1);
+const JWT_SECRET=process.env.JWT_SECRET || (IS_PRODUCTION ? "" : "dev-only-change-me");
+if(IS_PRODUCTION && !process.env.JWT_SECRET){ console.error("FATAL: JWT_SECRET is required in production."); process.exit(1); }
+// A cost-12 dummy hash keeps the unknown-account login path on the same bcrypt work factor.
+const DUMMY_PASSWORD_HASH=await bcrypt.hash(randomBytes(32).toString("hex"),12);
+const GENERIC_REGISTRATION_MESSAGE="If an account can be created for this address, a verification email will be sent.";
+const GENERIC_VERIFICATION_MESSAGE="If this address has an unverified account, a verification email will be sent.";
+const GENERIC_PASSWORD_RESET_MESSAGE="If an account exists for that email, a password reset link has been sent.";
 const MODEL=process.env.OPENAI_MODEL||"gpt-5.4";
-const stripe=process.env.STRIPE_SECRET_KEY?new Stripe(process.env.STRIPE_SECRET_KEY):null;
+const stripeSecretKey=getStripeTestSecretKey(process.env.STRIPE_SECRET_KEY);
+const stripe=stripeSecretKey?new Stripe(stripeSecretKey):null;
 app.post("/api/stripe/webhook", express.raw({type:"application/json"}), async (req,res)=>{
   if(!stripe || !process.env.STRIPE_WEBHOOK_SECRET) return res.status(503).send("Stripe not configured");
   const sig=req.headers["stripe-signature"];
@@ -71,6 +98,7 @@ function rateLimit({windowMs,max,keyPrefix}) {
 }
 
 app.get("/",(req,res)=>res.sendFile(path.join(__dirname,"index.html")));
+app.get("/economics.js",(req,res)=>res.type("application/javascript").sendFile(path.join(__dirname,"economics.js")));
 
 const configuredDbPath=process.env.DB_PATH||path.join(__dirname,"autoworth.db");
 const resolvedDbPath=path.resolve(configuredDbPath);
@@ -125,6 +153,7 @@ checkout:db.prepare("SELECT * FROM checkout_sessions WHERE id=?"),
 eventExists:db.prepare("SELECT id FROM stripe_events WHERE id=?"),
 insertEvent:db.prepare("INSERT INTO stripe_events(id) VALUES(?)"),
 insertAuthToken:db.prepare("INSERT INTO auth_tokens(user_id,token_hash,kind,expires_at) VALUES(?,?,?,?)"),
+invalidateAuthTokens:db.prepare("UPDATE auth_tokens SET used_at=? WHERE user_id=? AND kind=? AND used_at IS NULL"),
 authToken:db.prepare("SELECT * FROM auth_tokens WHERE token_hash=? AND kind=? AND used_at IS NULL AND expires_at>?"),
 consumeAuthToken:db.prepare("UPDATE auth_tokens SET used_at=? WHERE id=? AND used_at IS NULL"),
 verifyUser:db.prepare("UPDATE users SET email_verified_at=CURRENT_TIMESTAMP WHERE id=?"),
@@ -188,55 +217,57 @@ app.get("/api/health",(req,res)=>{
     model:MODEL
   });
 });
-async function sendAuthEmail(to,subject,html){
-  if(!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) {
-    console.error("[AUTH_EMAIL] Not configured: RESEND_API_KEY or EMAIL_FROM is missing.");
-    throw new Error("EMAIL_NOT_CONFIGURED");
-  }
-  console.log("[AUTH_EMAIL] Sending:", subject);
-  const response=await fetch("https://api.resend.com/emails",{method:"POST",headers:{Authorization:`Bearer ${process.env.RESEND_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({from:process.env.EMAIL_FROM,to:[to],subject,html})});
-  const body=await response.text();
-  if(!response.ok){console.error("[AUTH_EMAIL] Resend rejected request. HTTP",response.status,body);throw new Error("EMAIL_SEND_FAILED");}
-  let result={};
-  try{result=JSON.parse(body)}catch{}
-  console.log("[AUTH_EMAIL] Resend accepted message. id:", result.id || "not-returned");
-  return result;
+function sendAuthEmail(to,subject,html){
+ return deliverAuthEmail({
+  to, subject, html,
+  apiKey:process.env.RESEND_API_KEY,
+  from:process.env.EMAIL_FROM
+ });
 }
-function issueAuthToken(userId,kind,ttlSeconds){const raw=randomBytes(32).toString("hex"),hash=createHash("sha256").update(raw).digest("hex");q.insertAuthToken.run(userId,hash,kind,Math.floor(Date.now()/1000)+ttlSeconds);return raw;}
-function appOrigin(req){return String(process.env.PUBLIC_APP_URL||`${req.protocol}://${req.get("host")}`).replace(/\/$/,"");}
+function issueAuthToken(userId,kind,ttlSeconds){
+ const now=Math.floor(Date.now()/1000);
+ return db.transaction(()=>issueSingleActiveAuthToken({
+  userId,kind,ttlSeconds,nowSeconds:now,
+  invalidateActive:(uid,tokenKind,usedAt)=>q.invalidateAuthTokens.run(usedAt,uid,tokenKind),
+  insertToken:(uid,hash,tokenKind,expiresAt)=>q.insertAuthToken.run(uid,hash,tokenKind,expiresAt)
+ }))();
+}
+function appOrigin(){return PUBLIC_APP_ORIGIN;}
 app.post("/api/auth/register",rateLimit({windowMs:900000,max:10,keyPrefix:"register"}),async(req,res)=>{try{
  const email=String(req.body.email||"").trim().toLowerCase(),pw=String(req.body.password||"");
  if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)||pw.length<10)return res.status(400).json({error:"Enter a valid email and a password with at least 10 characters."});
- const hash=await bcrypt.hash(pw,12),info=q.insertUser.run(email,hash),uid=Number(info.lastInsertRowid),raw=issueAuthToken(uid,"verify",86400),link=`${appOrigin(req)}/?verify=${encodeURIComponent(raw)}`;
- try{await sendAuthEmail(email,"Confirm your AutoWorth email",`<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#172033"><h1>Welcome to AutoWorth</h1><p>Your next efficiency improvement starts here.</p><p>Confirm your email address to activate your account and save your workflow reports.</p><p><a href="${link}" style="display:inline-block;background:#172033;color:#fff;padding:14px 22px;border-radius:8px;text-decoration:none">Verify email address</a></p><p>This link expires in 24 hours. If you did not create this account, you can ignore this message.</p></div>`);}
- catch(e){db.prepare("DELETE FROM auth_tokens WHERE user_id=? AND kind='verify'").run(uid);db.prepare("DELETE FROM users WHERE id=?").run(uid);if(e.message==="EMAIL_NOT_CONFIGURED")return res.status(503).json({error:"Email delivery is not configured yet. Please contact support; account creation is temporarily unavailable."});return res.status(502).json({error:"We could not send the verification email. Please try again shortly."});}
- res.json({verificationRequired:true,message:"Check your inbox to verify your email address."});
- }catch(e){if(String(e).includes("UNIQUE"))return res.status(409).json({error:"An account with this email already exists. Try signing in instead."});console.error(e);res.status(500).json({error:"Registration failed."})}});
+ const hash=await bcrypt.hash(pw,12),info=q.insertUser.run(email,hash),uid=Number(info.lastInsertRowid),raw=issueAuthToken(uid,"verify",86400),link=`${appOrigin()}/?verify=${encodeURIComponent(raw)}`;
+ // Respond before email delivery so registration timing does not reveal whether the address was new.
+ res.json({verificationRequired:true,message:GENERIC_REGISTRATION_MESSAGE});
+ // Keep the pending account and its hashed verification token if delivery fails.
+ // A provider/network timeout can happen after acceptance; deleting the account
+ // could invalidate a link that was actually delivered. The user can request a
+ // fresh verification email through the resend flow.
+ void sendAuthEmail(email,"Confirm your AutoWorth email",`<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#172033"><h1>Welcome to AutoWorth</h1><p>Your next efficiency improvement starts here.</p><p>Confirm your email address to activate your account and save your workflow reports.</p><p><a href="${link}" style="display:inline-block;background:#172033;color:#fff;padding:14px 22px;border-radius:8px;text-decoration:none">Verify email address</a></p><p>This link expires in 24 hours. If you did not create this account, you can ignore this message.</p></div>`).catch(()=>{});
+ }catch(e){if(String(e).includes("UNIQUE"))return res.json({verificationRequired:true,message:GENERIC_REGISTRATION_MESSAGE});res.status(500).json({error:"Registration failed."})}});
 app.post("/api/auth/verify",rateLimit({windowMs:900000,max:20,keyPrefix:"verify"}),(req,res)=>{const raw=String(req.body.token||""),hash=createHash("sha256").update(raw).digest("hex"),row=q.authToken.get(hash,"verify",Math.floor(Date.now()/1000));if(!row)return res.status(400).json({error:"This verification link is invalid or has expired. Request a new one."});db.transaction(()=>{q.consumeAuthToken.run(Math.floor(Date.now()/1000),row.id);q.verifyUser.run(row.user_id)})();const u=q.userForToken.get(row.user_id);res.cookie("autoworth_token",token(u),{httpOnly:true,sameSite:"lax",secure:process.env.NODE_ENV==="production",maxAge:604800000});res.json({user:{id:u.id,email:u.email},message:"Email verified. Welcome to AutoWorth."})});
-app.post("/api/auth/resend-verification",rateLimit({windowMs:900000,max:5,keyPrefix:"resendverify"}),async(req,res)=>{const email=String(req.body.email||"").trim().toLowerCase(),u=q.userByEmail.get(email);if(u&&!u.email_verified_at){const raw=issueAuthToken(u.id,"verify",86400),link=`${appOrigin(req)}/?verify=${encodeURIComponent(raw)}`;try{await sendAuthEmail(email,"Your AutoWorth verification link",`<p>Confirm your email:</p><p><a href="${link}">Verify email address</a></p><p>This link expires in 24 hours.</p>`)}catch(e){return res.status(503).json({error:"We could not send the email. Please try again later."})}}res.json({message:"If this address has an unverified account, a new verification email has been sent."})});
+app.post("/api/auth/resend-verification",rateLimit({windowMs:900000,max:5,keyPrefix:"resendverify"}),async(req,res)=>{
+ const email=String(req.body.email||"").trim().toLowerCase(),u=q.userByEmail.get(email);
+ if(u&&!u.email_verified_at){
+  const raw=issueAuthToken(u.id,"verify",86400),link=`${appOrigin()}/?verify=${encodeURIComponent(raw)}`;
+  void sendAuthEmail(email,"Your AutoWorth verification link",`<p>Confirm your email:</p><p><a href="${link}">Verify email address</a></p><p>This link expires in 24 hours.</p>`).catch(()=>{});
+ }
+ res.json({message:GENERIC_VERIFICATION_MESSAGE});
+});
 app.post("/api/auth/forgot-password",rateLimit({windowMs:900000,max:5,keyPrefix:"forgot"}),async(req,res)=>{
  const email=String(req.body.email||"").trim().toLowerCase();
  const u=q.userByEmail.get(email);
- console.log("[AUTH_FORGOT] Account lookup:", u ? "FOUND" : "NOT_FOUND");
  if(u){
-  const raw=issueAuthToken(u.id,"reset",3600),link=`${appOrigin(req)}/?reset=${encodeURIComponent(raw)}`;
-  try{
-   await sendAuthEmail(email,"Reset your AutoWorth password",`<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto"><h1>Password reset</h1><p>We received a request to reset your AutoWorth password.</p><p><a href="${link}">Choose a new password</a></p><p>This one-time link expires in one hour. If you did not request this, ignore this email.</p></div>`);
-  }catch(e){
-   console.error("[AUTH_FORGOT] Email delivery failed:",e.message);
-   return res.status(503).json({error:"Password reset email could not be sent. Please try again later."});
-  }
+  const raw=issueAuthToken(u.id,"reset",3600),link=`${appOrigin()}/?reset=${encodeURIComponent(raw)}`;
+  void sendAuthEmail(email,"Reset your AutoWorth password",`<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto"><h1>Password reset</h1><p>We received a request to reset your AutoWorth password.</p><p><a href="${link}">Choose a new password</a></p><p>This one-time link expires in one hour. If you did not request this, ignore this email.</p></div>`).catch(()=>{});
  }
- res.json({message:"If an account exists for that email, a password reset link has been sent."});
+ res.json({message:GENERIC_PASSWORD_RESET_MESSAGE});
 });
-app.post("/api/auth/reset-password",rateLimit({windowMs:900000,max:10,keyPrefix:"reset"}),async(req,res)=>{const raw=String(req.body.token||""),pw=String(req.body.password||"");if(pw.length<10)return res.status(400).json({error:"Use a password with at least 10 characters."});const hash=createHash("sha256").update(raw).digest("hex"),row=q.authToken.get(hash,"reset",Math.floor(Date.now()/1000));if(!row)return res.status(400).json({error:"This reset link is invalid, expired or already used."});const pwHash=await bcrypt.hash(pw,12);db.transaction(()=>{q.updatePassword.run(pwHash,row.user_id);db.prepare("UPDATE users SET session_version=session_version+1 WHERE id=?").run(row.user_id);q.consumeAuthToken.run(Math.floor(Date.now()/1000),row.id);db.prepare("UPDATE auth_tokens SET used_at=? WHERE user_id=? AND kind='reset' AND used_at IS NULL").run(Math.floor(Date.now()/1000),row.user_id)})();res.clearCookie("autoworth_token");res.json({message:"Password updated. You can now sign in with your new password."})});
+app.post("/api/auth/reset-password",rateLimit({windowMs:900000,max:10,keyPrefix:"reset"}),async(req,res)=>{const raw=String(req.body.token||""),pw=String(req.body.password||"");if(pw.length<10)return res.status(400).json({error:"Use a password with at least 10 characters."});const hash=createHash("sha256").update(raw).digest("hex"),now=Math.floor(Date.now()/1000),row=q.authToken.get(hash,"reset",now);if(!row)return res.status(400).json({error:"This reset link is invalid, expired or already used."});const pwHash=await bcrypt.hash(pw,12);try{db.transaction(()=>{const consumed=db.prepare("UPDATE auth_tokens SET used_at=? WHERE id=? AND user_id=? AND kind='reset' AND used_at IS NULL AND expires_at>?").run(now,row.id,row.user_id,now);if(consumed.changes!==1)throw new Error("RESET_TOKEN_ALREADY_USED");q.updatePassword.run(pwHash,row.user_id);db.prepare("UPDATE users SET session_version=session_version+1 WHERE id=?").run(row.user_id);db.prepare("UPDATE auth_tokens SET used_at=? WHERE user_id=? AND kind='reset' AND used_at IS NULL").run(now,row.user_id)})();}catch(e){if(e.message==="RESET_TOKEN_ALREADY_USED")return res.status(400).json({error:"This reset link is invalid, expired or already used."});throw e;}res.clearCookie("autoworth_token");res.json({message:"Password updated. You can now sign in with your new password."})});
 app.post("/api/auth/login",rateLimit({windowMs:900000,max:15,keyPrefix:"login"}),async(req,res)=>{
  const email=String(req.body.email||"").trim().toLowerCase(),pw=String(req.body.password||""),u=q.userByEmail.get(email);
- if(!u){console.warn("[AUTH_LOGIN] Account lookup: NOT_FOUND");return res.status(401).json({error:"Invalid email or password."});}
- const passwordMatches=await bcrypt.compare(pw,u.password_hash);
- console.log("[AUTH_LOGIN] Account lookup: FOUND | Password match:",passwordMatches,"| Email verified:",Boolean(u.email_verified_at));
- if(!passwordMatches)return res.status(401).json({error:"Invalid email or password."});
- if(!u.email_verified_at)return res.status(403).json({error:"Please verify your email before signing in. You can request a new verification email."});
+ const passwordMatches=await bcrypt.compare(pw,u?.password_hash||DUMMY_PASSWORD_HASH);
+ if(!u||!passwordMatches||!u.email_verified_at)return res.status(401).json({error:"Invalid email or password. If you have not verified your email, request a new verification link."});
  res.cookie("autoworth_token",token(u),{httpOnly:true,sameSite:"lax",secure:process.env.NODE_ENV==="production",maxAge:604800000});
  res.json({user:{id:u.id,email:u.email}});
 });
@@ -274,7 +305,7 @@ app.get("/api/billing/status",auth,(req,res)=>{
 app.post("/api/billing/create-checkout-session",auth,async(req,res)=>{
   if(!stripe || !process.env.STRIPE_PRICE_ID) return res.status(503).json({error:"Stripe is not configured yet."});
   const u=db.prepare("SELECT id,email FROM users WHERE id=?").get(req.user.id);
-  const origin=String(process.env.PUBLIC_APP_URL||`${req.protocol}://${req.get("host")}`).replace(/\/$/,"");
+  const origin=appOrigin();
   try{
     const session=await stripe.checkout.sessions.create({
       mode:"payment",
@@ -302,13 +333,16 @@ app.post("/api/analyze",rateLimit({windowMs:600000,max:30,keyPrefix:"analyze"}),
 app.post("/api/reports",auth,(req,res)=>{
  const title=String(req.body.title||"Untitled workflow").slice(0,120),workflow=String(req.body.workflow||"").slice(0,12000),analysis=req.body.analysis,economics=req.body.economics,paymentSessionId=String(req.body.paymentSessionId||"").trim();
  if(!workflow||!analysis)return res.status(400).json({error:"Missing report data"});
+ const validatedEconomics=validateAndNormalizeEconomics(economics);
+ if(!validatedEconomics.ok)return res.status(400).json({error:validatedEconomics.error});
+ const normalizedEconomics=validatedEconomics.economics;
  try{
    if(paymentSessionId){
      const paid=q.paidCheckout.get(paymentSessionId,req.user.id);
      if(!paid)return res.status(403).json({error:"A confirmed payment is required to auto-save this report."});
      const existing=q.reportByPaymentSession.get(req.user.id,paymentSessionId);
      if(existing)return res.json({id:existing.id,alreadySaved:true});
-     const saved=q.insertPaidReport.run(req.user.id,title,workflow,JSON.stringify(analysis),JSON.stringify(economics??null),paymentSessionId);
+     const saved=q.insertPaidReport.run(req.user.id,title,workflow,JSON.stringify(analysis),JSON.stringify(normalizedEconomics),paymentSessionId);
      return res.json({id:saved.lastInsertRowid,alreadySaved:false});
    }
    const tx=db.transaction(()=>{
@@ -318,7 +352,7 @@ app.post("/api/reports",auth,(req,res)=>{
        const debit=db.prepare("UPDATE users SET report_credits=report_credits-1 WHERE id=? AND report_credits>0").run(req.user.id);
        if(debit.changes!==1)throw Object.assign(new Error("PAYWALL"),{code:"PAYWALL"});
      }
-     return q.insertReport.run(req.user.id,title,workflow,JSON.stringify(analysis),JSON.stringify(economics??null));
+     return q.insertReport.run(req.user.id,title,workflow,JSON.stringify(analysis),JSON.stringify(normalizedEconomics));
    });
    const r=tx();res.json({id:r.lastInsertRowid});
  }catch(e){
@@ -337,7 +371,9 @@ app.put("/api/reports/:id",auth,(req,res)=>{
  const workflow=String(req.body.workflow||"").slice(0,12000),analysis=req.body.analysis,economics=req.body.economics;
  if(!Number.isInteger(id)||id<=0)return res.status(400).json({error:"Invalid report ID."});
  if(!workflow||!analysis||!economics||economics.available===false)return res.status(400).json({error:"Valid workflow and economics data are required."});
- const result=db.prepare("UPDATE reports SET workflow=?,analysis_json=?,economics_json=? WHERE id=? AND user_id=?").run(workflow,JSON.stringify(analysis),JSON.stringify(economics),id,req.user.id);
+ const validatedEconomics=validateAndNormalizeEconomics(economics);
+ if(!validatedEconomics.ok)return res.status(400).json({error:validatedEconomics.error});
+ const result=db.prepare("UPDATE reports SET workflow=?,analysis_json=?,economics_json=? WHERE id=? AND user_id=?").run(workflow,JSON.stringify(analysis),JSON.stringify(validatedEconomics.economics),id,req.user.id);
  if(result.changes!==1)return res.status(404).json({error:"Saved report not found."});
  res.json({id,updated:true});
 });
@@ -372,7 +408,7 @@ app.get("/api/reports/:id/pdf",auth,(req,res)=>{
   const money=v=>numeric(v)?`$${Number(v).toLocaleString("en-US",{minimumFractionDigits:0,maximumFractionDigits:0})}`:"—";
   const unitCost=v=>numeric(v)?`$${Number(v).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:4})}`:"—";
   // AI error rate is stored as a fraction; review coverage is stored as 0..100%.
-  const pct=v=>numeric(v)?`${(Number(v)>1?Number(v):Number(v)*100).toFixed(1)}%`:"—";
+  const pct=v=>numeric(v)?`${(e.modelVersion==="2.4"?Number(v):(Number(v)>1?Number(v):Number(v)*100)).toFixed(1)}%`:"—";
   const percentValue=v=>numeric(v)?`${Number(v).toFixed(1)}%`:"—";
   const cleanTitle=String(r.title||"AutoWorth Report").normalize("NFC").replace(/[\\/:*?\"<>|\x00-\x1F]/g," ").replace(/\s+/g," ").trim().replace(/[. ]+$/g,"").slice(0,90)||"AutoWorth Report";
   const fallbackName=cleanTitle.normalize("NFKD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-zA-Z0-9 _-]/g,"").trim().replace(/[ _]+/g,"-").replace(/-+/g,"-").slice(0,80)||`AutoWorth-Report-${r.id}`;
@@ -426,7 +462,7 @@ app.get("/api/reports/:id/pdf",auth,(req,res)=>{
     ["Current monthly cost",money(e.current),blue],
     ["Automation + review",money(e.automation),"#0f8b70"],
     ["Risk-adjusted saving",money(e.saving),"#0f8b70"],
-    ["Estimated payback",numeric(e.payback)?`${Number(e.payback).toFixed(1)} mo`:"—",amber]
+    ["Estimated payback",numeric(e.payback)?`${Number(e.payback).toFixed(1)} mo`:"No payback",amber]
   ];
   const gridY=doc.y;
   metrics.forEach((m,i)=>card(left+(i%2)*250,gridY+Math.floor(i/2)*65,240,54,m[0],m[1],m[2]));
@@ -445,8 +481,18 @@ app.get("/api/reports/:id/pdf",auth,(req,res)=>{
     doc.y=chartY+70;
     if(saving!==null){
       const preRisk=current-automation,adjustment=preRisk-saving;
-      doc.font("Helvetica").fontSize(8).fillColor(muted).text(`Gross monthly saving before risk adjustment: ${money(preRisk)}. Implied risk/quality adjustment: ${money(adjustment)}. Final risk-adjusted saving: ${money(saving)}. Risk adjustment assumes 6 minutes of human correction per AI error, valued at the stated labor rate.`,left,doc.y,{width:contentW});
+      const riskText=e.modelVersion==="2.4" ? `Net monthly savings include AI variable cost, routine human review, incremental exception handling, incremental error correction and fixed monthly software/integration cost. Error correction uses ${Number(e.correctionMinutes||0)} minutes per AI error; exception handling and error correction are additional to routine review and must not duplicate labor time.` : `Gross monthly saving before risk adjustment: ${money(preRisk)}. Implied risk/quality adjustment: ${money(adjustment)}. Final legacy risk-adjusted saving: ${money(saving)}. Legacy V2.3 assumes 6 minutes of human correction per AI error.`;
+      doc.font("Helvetica").fontSize(8).fillColor(muted).text(riskText,left,doc.y,{width:contentW});
     }
+  }
+  if(e.modelVersion==="2.4"){
+    heading("Monthly operating cost breakdown");
+    const c=e.costs||{};
+    [["AI variable cost",c.aiVariable],["Routine human review",c.humanReview],["Incremental exception handling",c.exceptionHandling],["Incremental error correction",c.errorCorrection],["Fixed software / integration",c.fixedSoftware],["Total new monthly operating cost",c.totalOperating]].forEach(([label,value])=>labelValue(label,money(value)));
+    labelValue("First-year net benefit",money(e.firstYearNetBenefit));
+    labelValue("12-month ROI",numeric(e.roi12MonthPct)?`${Number(e.roi12MonthPct).toFixed(1)}%`:"Not applicable (zero initial investment)");
+    if(e.scenarios){heading("Scenario comparison");for(const [name,label] of [["conservative","Conservative"],["realistic","Realistic"],["optimistic","Optimistic"]]){const z=e.scenarios[name];if(z){labelValue(`${label} — monthly operating cost`,money(z.newMonthlyCost));labelValue(`${label} — net monthly savings`,money(z.monthlyNetSavings));labelValue(`${label} — payback`,numeric(z.paybackMonths)?`${Number(z.paybackMonths).toFixed(1)} months`:"No payback");}}}
+    paragraph("Scenario factors are deterministic sensitivity adjustments, not empirical industry benchmarks or probabilities. Conservative: error and exception rates ×1.5, review time ×1.25, fixed cost ×1.15, setup cost ×1.25. Realistic: submitted inputs. Optimistic: error and exception rates ×0.7, review time ×0.85, fixed cost ×0.9, setup cost ×0.9.",{size:8,color:muted});
   }
   if(numeric(e.errorRate))labelValue("Assumed AI error rate",pct(e.errorRate));
   if(numeric(e.reviewRate))labelValue("Human review coverage",percentValue(e.reviewRate));
@@ -511,4 +557,4 @@ app.get("/api/reports/:id/pdf",auth,(req,res)=>{
 });
 app.delete("/api/reports/:id",auth,(req,res)=>{q.deleteReport.run(Number(req.params.id),req.user.id);res.json({ok:true})});
 app.get("/{*splat}",(req,res)=>res.sendFile(path.join(__dirname,"index.html")));
-app.listen(PORT,()=>console.log("AutoWorth V2.3.14 on http://localhost:"+PORT));
+app.listen(PORT,()=>console.log("AutoWorth V2.4.7.4 on http://localhost:"+PORT));

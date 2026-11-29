@@ -1,0 +1,10 @@
+AutoWorth V2.4.1 – Risk-Adjusted ROI consistency and data-integrity fixes
+
+- The browser now calls the shared deterministic economics.js engine used by PDF recalculation.
+- All conservative/realistic/optimistic scenario multipliers are applied consistently to every required cost bucket and setup cost.
+- Legacy V2.3 reports retain the original six-minute correction formula when opened and saved; they are not silently upgraded to V2.4.
+- Report creation and updates validate economics on the server and persist recalculated values rather than trusting client-supplied totals.
+- Added explicit same-origin delivery for economics.js so the browser can import the shared engine.
+- Added scenario-component, saved-recalculation, and legacy round-trip regression tests.
+- Updated application/package version to 2.4.1.
+- No database schema migration. No changes to authentication, session handling, Stripe configuration, or payment logic.

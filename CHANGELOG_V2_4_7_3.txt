@@ -1,0 +1,15 @@
+AutoWorth V2.4.7.3 — Release Consistency & Reset Concurrency Verification
+
+- Standardized current release metadata and documentation to version 2.4.7.3.
+- Kept the existing package-lock.json dependency graph and Render `npm ci` build command.
+- Added a real local HTTP/SQLite integration test that sends two concurrent password-reset requests using the same one-time token.
+- The integration test verifies exactly one request succeeds, the token is consumed, the password is changed only once, and the session version increments exactly once.
+- Preserved PUBLIC_APP_URL production HTTPS enforcement and Stripe Test-only key validation.
+
+Validation scope:
+- Run `npm ci` in a clean supported environment, then `npm test`.
+- The reset concurrency test starts a local application process against a temporary SQLite database; it does not use production data, external email, Stripe, GitHub, or Render.
+- Render/Linux native dependency installation and full staging integration flows remain separate release gates.
+- Stripe must remain in Test/Sandbox mode.
+
+Release status: NOT APPROVED FOR STAGING OR PRODUCTION until independent audit and remaining environment-specific checks are completed.

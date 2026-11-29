@@ -1,0 +1,13 @@
+AutoWorth V2.4.7.4 — Release Documentation Fix
+
+Scope: documentation and release metadata only. No application behavior, database schema, authentication logic, economics calculations, PDF generation, Stripe integration, or dependency versions were changed.
+
+- Updated package.json version to 2.4.7.4.
+- Updated package-lock.json root package metadata to 2.4.7.4 without changing the dependency graph.
+- Updated the server startup banner to 2.4.7.4.
+- Corrected the README current-release section: lockfile and reset-concurrency integration test are now documented as present, while Linux/Render and staging verification remain open release gates.
+- Documented the 62/62 test result reported by the developer and independently by Codex, plus the developer-reported npm ci and zero-vulnerability npm audit result.
+
+No new test was added because this release changes documentation and release metadata only. The existing V2.4.7.3 test suite should be rerun after npm ci in the user's clean working copy.
+
+Release status: NOT APPROVED FOR STAGING OR PRODUCTION. Do not deploy until dependency verification, Linux/native SQLite installation, and controlled staging end-to-end flows are completed. Stripe remains Test/Sandbox only.

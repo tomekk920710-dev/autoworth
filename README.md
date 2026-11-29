@@ -1,10 +1,14 @@
-## V2.3.10
+## AutoWorth V2.4.7.4
+
+Risk-adjusted ROI engine with shared browser/server/PDF calculations, strict model-version handling, bounded numeric validation, and legacy V2.3 report compatibility.
+
+### Historical release note: V2.3.10
 
 - Fixed PDF downloads to use the saved report title from the server's `Content-Disposition` header.
 - Prefers UTF-8 `filename*`, falls back to `filename`, sanitizes the filename, and preserves the `.pdf` extension.
 - No changes to Stripe, authentication, report storage, or PDF calculation logic.
 
-# AutoWorth V2.3.9
+# AutoWorth V2.4.7.4
 
 Premium workflow automation analysis SaaS. The app provides AI workflow interpretation, deterministic economics, risk-aware decisions, saved reports, PDF export and Stripe Full Report checkout.
 
@@ -17,7 +21,7 @@ Premium workflow automation analysis SaaS. The app provides AI workflow interpre
 - `DB_PATH` — point this to a persistent mounted disk path in production
 - `RESEND_API_KEY` — Resend API key for verification and password reset email
 - `EMAIL_FROM` — sender address on a domain verified in Resend
-- `STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET` — keep Test/Sandbox values until end-to-end QA is complete
+- `STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET` — Stripe Test/Sandbox secret key is enforced at startup; this release rejects non-Test keys. Use a standard `sk_test_` value. Restricted `rk_test_` keys are intentionally rejected because the required Checkout permissions have not been verified.
 
 ## Email setup
 Create a Resend account, verify a sending domain, then add `RESEND_API_KEY` and `EMAIL_FROM` in Render. `EMAIL_FROM` should be a verified sender, e.g. `AutoWorth <accounts@your-verified-domain>`.
@@ -26,9 +30,11 @@ Registration intentionally does not create an authenticated session until the us
 
 ## Local development
 ```bash
-npm install
+npm ci
 npm run dev
 ```
+
+For local development, set `PUBLIC_APP_URL=http://localhost:3000`. Production startup requires a valid HTTPS `PUBLIC_APP_URL`; email and Checkout links are never derived from request Host headers.
 
 ## Deployment notes
 The included Render blueprint lists the required environment variables but does not provision persistent disk storage on the Free plan. Before accepting real customer accounts/payments, configure durable storage or migrate SQLite to a managed database. Never use Stripe Live keys until checkout, webhook fulfillment, report recovery, and refund/support flows have passed QA.
@@ -73,9 +79,15 @@ PDF economics totals are recalculated from the saved deterministic inputs at exp
 - Improved browser/password-manager autocomplete metadata for account credentials.
 
 
-## Current release
+## Current release — V2.4.7.4
 
-V2.3.12 adds persistent SQLite-backed rate limiting, HTTP security headers, and a real SQLite health check. See `CHANGELOG_V2_3_12.txt` for validation scope and deployment notes.
+V2.4.7.4 is a documentation and release-metadata correction on top of V2.4.7.3. It does not change application behavior, database schema, authentication logic, economics calculations, PDF generation, Stripe integration, or dependencies.
+
+The V2.4.7.3 release includes a committed `package-lock.json` for `npm ci`, production HTTPS enforcement for `PUBLIC_APP_URL`, Stripe standard Test-key validation, and a local HTTP/SQLite password-reset concurrency integration test. The concurrency test verifies that two simultaneous reset requests using the same token result in exactly one successful request and one rejected request, with a single password update and session-version increment.
+
+Validation reported for V2.4.7.3: 62 automated tests passed, 0 failed, and 0 skipped in the developer's Windows environment; the independent Codex audit also reported 62/62 passing tests. The developer additionally reported a successful `npm ci` and an npm audit result of 0 vulnerabilities. These results do not establish Linux/Render compatibility or production readiness.
+
+**Release gate:** NOT APPROVED FOR STAGING OR PRODUCTION until dependency verification in the intended build environment, Linux/native SQLite installation, and controlled staging end-to-end flows are completed. See `CHANGELOG_V2_4_7_4.txt` and `CHANGELOG_V2_4_7_3.txt`. Stripe must remain in Test/Sandbox mode.
 
 
 ## V2.3.13 authentication and database reliability

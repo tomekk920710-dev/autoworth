@@ -1,0 +1,8 @@
+AutoWorth V2.4.3 – Legacy Compatibility and Security Hardening
+
+- Fixed browser normalization of legacy AI error rates stored as fractions (0.03) or percentages (3).
+- Removed the unsafe fallback that substituted AI error rate for missing human review coverage.
+- Legacy reports with missing or invalid required assumptions now show a blocking message and cannot be recalculated or overwritten from the browser.
+- Removed detailed login outcome logging to reduce account-state exposure in application logs.
+- Added regression tests for legacy error-rate normalization, missing review coverage, and independent preservation of review/error percentages.
+- No database schema, authentication flow, Stripe configuration, or payment behavior changes.
