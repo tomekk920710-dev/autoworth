@@ -1,0 +1,26 @@
+AutoWorth V2.4.5 – Sprint 1 Security Completion
+
+Scope
+- Removed per-message authentication email logging. Authentication email delivery no longer logs recipient-correlated send/configuration/success/failure events or provider response bodies.
+- Added a dedicated Resend delivery helper that returns generic errors and does not expose provider response details.
+- Registration now preserves the pending user and hashed verification token when email delivery fails or has an ambiguous network outcome. This avoids deleting an account after a provider may already have accepted the message; users can request another verification email through the resend flow.
+- Added startup validation for STRIPE_SECRET_KEY. Only Stripe Test-mode secret key prefixes (sk_test_ and rk_test_) are accepted. Live and unrecognized configured keys fail closed before the Stripe client is initialized. Stripe remains optional when no key is configured.
+- Added unit tests for email transport behavior, provider error privacy, Stripe key validation, registration cleanup regression, and version/configuration documentation.
+- Updated package, README, and startup version labels to V2.4.5.
+
+Preserved
+- Existing user records, password hashes, SQLite schema, and report data.
+- Existing verification and reset token formats, expiry, and one-time-use behavior.
+- Existing economics calculations, Saved Reports, PDF export, and report ownership checks.
+- Stripe checkout/webhook implementation and Test-mode flow; no payment flow or webhook semantics changed.
+
+Operational notes
+- Email delivery remains best-effort and asynchronous. This release does not add a durable queue or retry mechanism. If a verification email is not received, the user can request another through resend verification. Password reset can be requested again.
+- A configured Stripe Live key now causes application startup to fail intentionally. Confirm that the deployed key is a Test-mode secret before deploying this version.
+- This release does not add package-lock.json or change Render's install command.
+
+Validation
+- Local unit and source-regression tests: see release QA results.
+- No database was opened or modified; no migration was run.
+- No email provider, Stripe API, Render service, or production environment was contacted.
+- HTTP endpoint, browser, and external integration tests remain outstanding.

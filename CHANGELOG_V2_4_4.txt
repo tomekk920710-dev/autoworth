@@ -1,0 +1,27 @@
+AutoWorth V2.4.4 – Sprint 1 Authentication Security Hardening
+
+Scope
+- Registration returns the same generic success response for new and already-registered email addresses.
+- Registration verification email delivery is dispatched after the generic response; failed delivery triggers cleanup of the pending user and verification token.
+- Forgot-password and resend-verification return generic responses regardless of account existence or email-provider failure.
+- Authentication email delivery failures no longer expose account state or provider response bodies in logs.
+- Login performs a cost-12 bcrypt comparison using a per-process random dummy hash when the email address is unknown.
+- Unverified accounts receive the same generic login failure response as invalid credentials.
+- Frontend registration feedback uses the server's generic response instead of asserting that a new account was created.
+- Package, README, and startup version labels updated to V2.4.4.
+- Added source-regression tests for the authentication hardening changes.
+
+Preserved
+- Password hashing cost and stored password hashes.
+- Existing verification and reset token formats, expiry, and one-time-use behavior.
+- Existing SQLite schema and user/report data.
+- Existing report calculations, Saved Reports, PDF export, and Stripe Sandbox integration.
+
+Validation
+- `node --test`: 34 passed, 0 failed.
+- `node --check server.js`: passed.
+- `node --check economics.js`: passed.
+- `node --check auth-session.js`: passed.
+- No dependencies installed or updated.
+- No database opened or modified; no server, external email provider, Stripe, or production service contacted.
+- HTTP endpoint integration tests and live email-delivery tests remain outstanding.

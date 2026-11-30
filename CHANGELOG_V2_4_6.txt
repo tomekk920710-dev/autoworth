@@ -1,0 +1,24 @@
+AutoWorth V2.4.6 – Release Readiness and Auth Token Hardening
+
+Scope
+- Aligned package.json, README, and server startup version labels to V2.4.6.
+- Changed auth token issuance so a newly issued verification or password-reset token invalidates any previous unused token of the same purpose for the same user. Invalidation and insertion occur in one SQLite transaction. Only SHA-256 token hashes are stored; raw tokens are returned to the email-link caller.
+- Restricted Stripe credentials to standard sk_test_ keys. rk_test_ restricted keys are rejected because the application's Checkout API permission requirements have not been validated for restricted-key scopes.
+- Added unit tests for token replacement scope, token invalidation, token hashing, and input validation; expanded Stripe key tests.
+
+Preserved
+- No database schema changes or migrations.
+- Existing user records, password hashes, reports, economics calculations, PDF generation, report ownership, and payment fulfillment logic remain unchanged.
+- Stripe remains optional when no secret key is configured. Configured Live, restricted, malformed, or unknown keys fail closed.
+
+Dependency reproducibility limitation
+- A package-lock.json could not be generated in this build environment: npm's offline cache did not contain the required registry metadata, and the online package-lock-only attempt did not complete within the available execution window.
+- No lockfile was fabricated. render.yaml therefore retains `npm install`; switching to `npm ci` without a valid committed lockfile would break deployment.
+- A lockfile must be generated and reviewed in a network-enabled, controlled dependency-management environment before staging. This release is not approved for staging until that work is complete.
+
+Validation
+- Unit/source tests and syntax checks are reported with the delivered release QA results.
+- No dependencies were installed or upgraded.
+- No database was opened or modified; no migration was run.
+- No email provider, Stripe API, GitHub, Render service, or production environment was contacted.
+- Real HTTP/startup integration tests remain outstanding.

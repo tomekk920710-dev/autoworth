@@ -1,0 +1,17 @@
+AutoWorth V2.4.0 — Risk-Adjusted ROI Engine
+
+- Added deterministic V2.4 economics calculation with itemized monthly operating costs: AI variable cost, routine human review, incremental exception handling, incremental error correction, and fixed monthly software/integration cost.
+- Added conservative, realistic, and optimistic sensitivity scenarios. Scenario multipliers are assumptions, not empirical benchmarks or probabilities.
+- Added annual gross savings, first-year net benefit, 12-month ROI, payback, and negative-savings handling. Loss-making workflows are no longer silently clamped to zero savings.
+- Added editable fixed-cost, exception-rate, exception-time, and error-correction-time assumptions to the economics UI.
+- Updated the PDF to show V2.4 cost breakdown, scenario comparisons, ROI, and calculation assumptions.
+- Preserved V2.3 legacy recalculation for previously saved reports without modelVersion=2.4. Legacy correction remains six minutes per AI error.
+- No database schema migration; new economics fields remain inside the existing economics JSON payload.
+- No changes to authentication, sessions, Stripe, payment handling, or database tables.
+
+Important modeling rule: exception-handling and error-correction time are incremental to routine human review. The same employee minutes must not be counted in multiple buckets.
+
+Scenario sensitivity factors:
+- Conservative: error rate ×1.5, exception rate ×1.5, review time ×1.25, fixed monthly cost ×1.15, setup cost ×1.25.
+- Realistic: submitted assumptions unchanged.
+- Optimistic: error rate ×0.7, exception rate ×0.7, review time ×0.85, fixed monthly cost ×0.9, setup cost ×0.9.

@@ -1,0 +1,10 @@
+AutoWorth V2.4.2 — Risk-Adjusted ROI hardening
+
+- Added explicit economics model classification. Recognized V2.3 legacy records remain legacy; unknown markers and ambiguous unversioned V2.4-shaped records are rejected rather than silently downgraded.
+- Added strict finite JSON-number validation and defensible upper bounds for economics inputs.
+- Added calculated-output finite checks to prevent overflowed values from being persisted or exported.
+- Updated browser legacy handling to stop and display a clear error for ambiguous/unsupported model versions.
+- Removed external Google Fonts import because the existing Content Security Policy intentionally blocks third-party font origins; local system-font fallbacks are used instead.
+- Updated package, startup and README release labels to V2.4.2.
+- Added tests for model classification, malformed/missing versions, non-number JSON types and excessive inputs.
+- No database schema, authentication, session, Stripe, or deployment configuration changes.

@@ -1,0 +1,14 @@
+AutoWorth V2.4.7.1 — Password Reset Concurrency & Release Consistency
+
+- Made password-reset token consumption conditional and atomic with the password update and session-version increment.
+- A reset request now fails if its one-time token was already consumed, expired, or concurrently used.
+- Updated current package and lockfile metadata, README, and startup banner to 2.4.7.1.
+- Added/updated regression coverage for reset-token single-use handling.
+- The checked-in package-lock.json is used by Render through `npm ci`.
+
+Validation:
+- Run `npm ci` from a clean environment, then `npm test`.
+- HTTP authentication and existing-database migration integration tests, Stripe Sandbox network tests, and Render/Linux build verification remain separate release gates.
+- Stripe must remain in Test/Sandbox mode.
+
+Release status: NOT APPROVED FOR STAGING OR PRODUCTION until the remaining integration and deployment-environment checks are completed.
